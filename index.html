@@ -8988,6 +8988,7 @@ window.PROJECT_DATA = {
     seq: 0,
     entries: {},
     meta: {},
+    misses: {},
     remoteState: null,
     dirty: false,
     ready: false,
@@ -9125,8 +9126,8 @@ window.PROJECT_DATA = {
       var rec = b ? syncClone(b) : null;
       var present = !!rec;
       list.forEach(function (ch) {
-        if (ch.del) { rec = null; present = false; return; }
-        if (!present) { rec = {}; present = true; }
+        if (ch.del) { present = false; return; }
+        if (!present) { rec = b ? syncClone(b) : {}; present = true; }
         if (ch.f) {
           Object.keys(ch.f).forEach(function (k) {
             if (ch.f[k] === null) delete rec[k];
@@ -9325,16 +9326,34 @@ window.PROJECT_DATA = {
     }, 900);
   }
 
-  function syncRefreshRun(forceAll) {
-    if (!SYNC.enabled) return Promise.resolve(false);
+  function syncDelay(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  function syncFetchList(expectOwn, attempt) {
+    attempt = attempt || 0;
     return syncReq('/v2/list/' + SYNC.ns, {}).then(function (list) {
       if (!list || !Array.isArray(list.entries)) throw new Error('sync list failed');
+      if (expectOwn && attempt < 2) {
+        var hasOwn = list.entries.some(function (e) { return e && e.path === SYNC.ownPath; });
+        if (!hasOwn) return syncDelay(800).then(function () { return syncFetchList(expectOwn, attempt + 1); });
+      }
+      return list;
+    });
+  }
+
+  function syncRefreshRun(forceAll) {
+    if (!SYNC.enabled) return Promise.resolve(false);
+    return syncFetchList(!!SYNC.entries[SYNC.ownPath]).then(function (list) {
       var paths = list.entries.filter(function (e) { return e && String(e.path).indexOf(SYNC_ENTRY_PREFIX) === 0; });
       var present = {};
       paths.forEach(function (e) { present[e.path] = true; });
 
       Object.keys(SYNC.entries).forEach(function (p) {
-        if (!present[p]) { delete SYNC.entries[p]; delete SYNC.meta[p]; }
+        if (present[p]) { SYNC.misses[p] = 0; return; }
+        if (p === SYNC.ownPath) return;
+        SYNC.misses[p] = (SYNC.misses[p] || 0) + 1;
+        if (SYNC.misses[p] >= 3) { delete SYNC.entries[p]; delete SYNC.meta[p]; delete SYNC.misses[p]; }
       });
 
       var toFetch = [];
@@ -9377,7 +9396,12 @@ window.PROJECT_DATA = {
   }
 
   function syncRefresh(forceAll) {
-    if (SYNC.refreshing) return SYNC.refreshing;
+    if (SYNC.refreshing) {
+      if (!forceAll) return SYNC.refreshing;
+      return SYNC.refreshing.catch(function () {}).then(function () {
+        return syncRefresh(true);
+      });
+    }
     SYNC.refreshing = syncRefreshRun(!!forceAll).then(function (r) {
       SYNC.refreshing = null;
       return r;
@@ -9497,9 +9521,9 @@ window.PROJECT_DATA = {
   }
 
   function syncNow() {
-    if (!SYNC.enabled) { toast('المزامنة غير مفعّلة', 'error'); return; }
+    if (!SYNC.enabled) { toast('المزامنة غير مفعّلة', 'error'); return Promise.resolve(false); }
     syncSetStatus('busy', '🔄 جاري المزامنة', 'بنزامن بيانات الفريق...');
-    syncPull(true).then(function () {
+    return syncPull(true).then(function () {
       if (SYNC.dirty) return syncPush();
       return null;
     }).then(function () {
@@ -9507,9 +9531,11 @@ window.PROJECT_DATA = {
         syncSetStatus('ok', '🟢 متزامن', 'آخر تحديث: ' + syncTimeStr());
         toast('تمت المزامنة مع الفريق', 'success');
       }
+      return true;
     }).catch(function (e) {
       console.warn('sync now', e);
       toast('تعذرت المزامنة. جرّب تاني بعد شوية.', 'error');
+      return false;
     });
   }
 
