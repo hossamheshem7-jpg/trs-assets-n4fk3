@@ -1,0 +1,67 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>sync test</title></head>
+<body><pre id="out">running</pre>
+<script>
+const out = [];
+const log = (s) => { out.push(s); document.getElementById('out').textContent = out.join('\n'); };
+async function tryFetch(label, url, opts) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 9000);
+  try {
+    const r = await fetch(url, Object.assign({ signal: ctrl.signal }, opts));
+    const acao = r.headers.get('access-control-allow-origin');
+    let body = '';
+    try { body = (await r.text()).slice(0, 300); } catch (e) { body = 'no body'; }
+    log(label + ' => status ' + r.status + ' acao=' + acao + ' body=' + body.replace(/\s+/g, ' '));
+    return { r, body };
+  } catch (e) {
+    log(label + ' => ERR ' + e.name + ': ' + e.message);
+    return null;
+  } finally { clearTimeout(t); }
+}
+(async () => {
+  // 1. jsonblob create
+  const jb = await tryFetch('jsonblob POST', 'https://jsonblob.com/api/jsonBlob', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ test: 1 })
+  });
+  if (jb && jb.r.ok) {
+    const loc = jb.r.headers.get('Location') || jb.r.headers.get('location');
+    log('jsonblob location=' + loc);
+    if (loc) {
+      await tryFetch('jsonblob GET', loc, {});
+      await tryFetch('jsonblob PUT', loc, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ test: 2 }) });
+      await tryFetch('jsonblob GET2', loc, {});
+    }
+  }
+  // 2. jsonstorage create
+  const js = await tryFetch('jsonstorage POST', 'https://api.jsonstorage.net/v1/json', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ test: 1 })
+  });
+  if (js && js.r.ok) {
+    try {
+      const data = JSON.parse(js.body);
+      log('jsonstorage uri=' + data.uri);
+      if (data.uri) {
+        await tryFetch('jsonstorage GET', data.uri, {});
+        await tryFetch('jsonstorage PUT', data.uri, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ test: 2 }) });
+      }
+    } catch (e) { log('jsonstorage parse err ' + e.message); }
+  }
+  // 3. restful-api.dev
+  const ra = await tryFetch('restful-api POST', 'https://api.restful-api.dev/objects', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'test', data: { x: 1 } })
+  });
+  if (ra && ra.r.ok) {
+    try {
+      const data = JSON.parse(ra.body);
+      log('restful id=' + data.id);
+      if (data.id) {
+        await tryFetch('restful GET', 'https://api.restful-api.dev/objects/' + data.id, {});
+        await tryFetch('restful PUT', 'https://api.restful-api.dev/objects/' + data.id, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'test2', data: { x: 2 } }) });
+      }
+    } catch (e) { log('restful parse err ' + e.message); }
+  }
+  log('DONE');
+})();
+</script>
+</body></html>
