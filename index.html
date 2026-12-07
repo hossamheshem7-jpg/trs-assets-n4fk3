@@ -47,6 +47,10 @@
   .brand p{margin:2px 0 0;font-size:12.5px;color:#a9c4dd}
   .header-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
   .header-actions .muted{color:#9fb6cc;font-size:12px}
+  .sync-pill{font-size:11.5px;font-weight:700;padding:4px 9px;border-radius:999px;background:rgba(148,163,184,.2);color:#cbd5e1;white-space:nowrap;cursor:default;border:1px solid rgba(148,163,184,.25)}
+  .sync-pill.ok{background:rgba(34,197,94,.16);color:#86efac;border-color:rgba(34,197,94,.35)}
+  .sync-pill.busy{background:rgba(245,158,11,.16);color:#fcd34d;border-color:rgba(245,158,11,.35)}
+  .sync-pill.err{background:rgba(239,68,68,.18);color:#fca5a5;border-color:rgba(239,68,68,.35)}
   .tabs{
     position:sticky; top:0; z-index:500;
     background:#fff; border-bottom:1px solid var(--line);
@@ -261,6 +265,7 @@
     </div>
   </div>
   <div class="header-actions">
+    <span id="syncStatus" class="sync-pill" title="حالة المزامنة">🔄</span>
     <span id="lastSaved" class="muted"></span>
     <button class="btn ghost" onclick="location.hash='#data'">⬇ البيانات</button>
   </div>
@@ -459,10 +464,11 @@
 
       <div class="card">
         <div class="card-head"><h3>نسخ احتياطي وتصدير</h3></div>
-        <p class="muted small">البيانات محفوظة على الجهاز نفسه. صدّر نسخة احتياطية بشكل دوري، أو استخدمها لنقل البيانات لجهاز تاني.</p>
+        <p class="muted small">البيانات محفوظة على الجهاز <b>ومتزامنة مع كل الأجهزة</b> المشتركة. أي تعديل من أي عضو في الفريق بيظهر عند الباقي خلال ثواني. صدّر نسخة احتياطية بشكل دوري كإجراء إضافي.</p>
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin:14px 0">
           <button class="btn" id="exportCsvBtn">⬇ تصدير المعدات CSV</button>
           <button class="btn dark" id="exportJsonBtn">⬇ نسخة احتياطية JSON</button>
+          <button class="btn ghost" id="syncNowBtn">🔄 مزامنة الآن</button>
         </div>
         <div class="field">
           <label>استعادة نسخة احتياطية JSON</label>
@@ -481,7 +487,7 @@
       </div>
     </div>
     <div class="footer-note">
-      بياناتك محفوظة محليًا في المتصفح (localStorage) على هذا الجهاز. للاستخدام المشترك بين أكثر من شخص، محتاجين نسخة بسيرفر وقاعدة بيانات — قول لي وأجهّزها.
+      بياناتك محفوظة محليًا في المتصفح (localStorage) وعلى السحابة المشتركة. أي تعديل من أي جهاز بيظهر عند كل الفريق تلقائيًا خلال ثواني — من غير كلمة مرور.
     </div>
   </section>
 </main>
@@ -8966,6 +8972,574 @@ window.PROJECT_DATA = {
     if (el) {
       el.textContent = 'آخر حفظ ' + new Date().toLocaleTimeString('ar-EG-u-nu-latn', { hour: '2-digit', minute: '2-digit' });
     }
+    if (SYNC.ready) syncSchedulePush();
+  }
+
+  /* ---------------- shared sync (MantleDB, per-device entries) ---------------- */
+
+  var SYNC = {
+    enabled: !!(window.PROJECT_DATA && Array.isArray(window.PROJECT_DATA.equipment)),
+    ns: 'trs-team-igoup2a79e',
+    key: '5f2353feccb63d63737a617c91bb3f5e3da258401eb3a4f680706e195d4d8c55',
+    base: 'https://mantledb.sh/v2/trs-team-igoup2a79e',
+    interval: 20000,
+    client: '',
+    ownPath: '',
+    seq: 0,
+    entries: {},
+    meta: {},
+    remoteState: null,
+    dirty: false,
+    ready: false,
+    pushing: false,
+    pushAgain: false,
+    refreshing: null,
+    timer: null,
+    pushTimer: null,
+    lastPullAt: null,
+    lastPushAt: null
+  };
+  var SYNC_CLIENT_KEY = 'rig_equipment_sync_client_v1';
+  var SYNC_CACHE_KEY = 'rig_equipment_sync_cache_v2';
+  var SYNC_BASE_KEY = 'rig_equipment_sync_remote_v2';
+  var SYNC_ENTRY_PREFIX = 'dv/';
+  var SYNC_MAX_MOVES = 150;
+  var SYNC_MAX_CHARS = 60000;
+
+  function syncTimeStr() {
+    return new Date().toLocaleTimeString('ar-EG-u-nu-latn', { hour: '2-digit', minute: '2-digit' });
+  }
+
+  function syncSetStatus(kind, text, title) {
+    var el = document.getElementById('syncStatus');
+    if (!el) return;
+    el.className = 'sync-pill' + (kind ? ' ' + kind : '');
+    el.textContent = text;
+    el.title = title || '';
+  }
+
+  function syncClone(v) {
+    return JSON.parse(JSON.stringify(v));
+  }
+
+  function syncVal(v) {
+    return JSON.stringify(v === undefined ? null : v);
+  }
+
+  function syncReq(path, opts) {
+    opts = opts || {};
+    var url = path.indexOf('/v2/') === 0 ? 'https://mantledb.sh' + path : SYNC.base + path;
+    var headers = {};
+    if (opts.body) headers['Content-Type'] = 'application/json';
+    if (SYNC.key) headers['X-Mantle-Key'] = SYNC.key;
+    var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 15000) : null;
+    return fetch(url, {
+      method: opts.method || 'GET',
+      headers: headers,
+      body: opts.body,
+      cache: 'no-store',
+      credentials: 'omit',
+      signal: ctrl ? ctrl.signal : undefined
+    }).then(function (r) {
+      if (timer) clearTimeout(timer);
+      if (r.status === 404) return null;
+      return r.text().then(function (txt) {
+        if (!r.ok) throw new Error('sync HTTP ' + r.status + ': ' + String(txt).slice(0, 160));
+        if (!txt) return null;
+        try { return JSON.parse(txt); } catch (e) { return null; }
+      });
+    }, function (e) {
+      if (timer) clearTimeout(timer);
+      throw e;
+    });
+  }
+
+  function syncBaseState() {
+    return projectState();
+  }
+
+  function syncEntriesArray() {
+    return Object.keys(SYNC.entries).map(function (k) { return SYNC.entries[k]; }).filter(Boolean);
+  }
+
+  function syncUnionMoves(a, b) {
+    var seen = {};
+    var out = [];
+    (a || []).concat(b || []).forEach(function (m) {
+      if (!m || !m.id || seen[m.id]) return;
+      seen[m.id] = true;
+      out.push(m);
+    });
+    out.sort(function (x, y) { return String(y.at || '').localeCompare(String(x.at || '')); });
+    return out.slice(0, SYNC_MAX_MOVES);
+  }
+
+  function syncApplyEntries(entries) {
+    var base = syncBaseState();
+    if (!base) return null;
+    var baseMap = {};
+    base.equipment.forEach(function (e) { baseMap[e.id] = e; });
+
+    var assertions = {};
+    var rigsBest = null;
+    var jobsBest = null;
+    var moves = [];
+
+    (entries || []).forEach(function (entry) {
+      if (!entry) return;
+      var by = String(entry.id || '');
+      Object.keys(entry.changes || {}).forEach(function (id) {
+        var ch = entry.changes[id];
+        if (!ch) return;
+        (assertions[id] = assertions[id] || []).push({
+          seq: (typeof ch.seq === 'number') ? ch.seq : 0,
+          by: by,
+          del: !!ch.del,
+          f: ch.f || null
+        });
+      });
+      if (Array.isArray(entry.rigs) && typeof entry.rigsSeq === 'number') {
+        if (!rigsBest || entry.rigsSeq > rigsBest.seq || (entry.rigsSeq === rigsBest.seq && by > rigsBest.by)) {
+          rigsBest = { seq: entry.rigsSeq, by: by, value: entry.rigs };
+        }
+      }
+      if (Array.isArray(entry.jobs) && typeof entry.jobsSeq === 'number') {
+        if (!jobsBest || entry.jobsSeq > jobsBest.seq || (entry.jobsSeq === jobsBest.seq && by > jobsBest.by)) {
+          jobsBest = { seq: entry.jobsSeq, by: by, value: entry.jobs };
+        }
+      }
+      if (Array.isArray(entry.mv)) moves = moves.concat(entry.mv);
+    });
+
+    if (rigsBest) base.rigs = syncClone(rigsBest.value);
+    if (jobsBest) base.jobs = syncClone(jobsBest.value);
+
+    var removals = {};
+    var additions = [];
+    Object.keys(assertions).forEach(function (id) {
+      var list = assertions[id].sort(function (a, b) {
+        return (a.seq - b.seq) || (a.by < b.by ? -1 : a.by > b.by ? 1 : 0);
+      });
+      var b = baseMap[id];
+      var rec = b ? syncClone(b) : null;
+      var present = !!rec;
+      list.forEach(function (ch) {
+        if (ch.del) { rec = null; present = false; return; }
+        if (!present) { rec = {}; present = true; }
+        if (ch.f) {
+          Object.keys(ch.f).forEach(function (k) {
+            if (ch.f[k] === null) delete rec[k];
+            else rec[k] = ch.f[k];
+          });
+        }
+      });
+      if (!present) {
+        if (b) removals[id] = true;
+        return;
+      }
+      if (b) {
+        var idx = base.equipment.findIndex(function (x) { return x.id === id; });
+        if (idx >= 0) base.equipment[idx] = rec;
+      } else {
+        additions.push(rec);
+      }
+    });
+
+    if (Object.keys(removals).length) {
+      base.equipment = base.equipment.filter(function (e) { return !removals[e.id]; });
+    }
+    additions.sort(function (a, b) { return String(a.id).localeCompare(String(b.id)); });
+    base.equipment = base.equipment.concat(additions);
+    base.movements = syncUnionMoves(moves, []);
+    return normalizeState(base);
+  }
+
+  function syncMergePending(baseline, mine, theirs) {
+    var base = baseline || syncBaseState();
+    var out = normalizeState(syncClone(theirs));
+    if (!base) return out;
+    var baseMap = {};
+    base.equipment.forEach(function (e) { baseMap[e.id] = e; });
+    var mineMap = {};
+    mine.equipment.forEach(function (e) { mineMap[e.id] = e; });
+    var outMap = {};
+    out.equipment.forEach(function (e, i) { outMap[e.id] = i; });
+
+    base.equipment.forEach(function (b) {
+      if (!mineMap[b.id] && Object.prototype.hasOwnProperty.call(outMap, b.id)) {
+        out.equipment.splice(outMap[b.id], 1);
+        outMap = {};
+        out.equipment.forEach(function (e, i) { outMap[e.id] = i; });
+      }
+    });
+
+    mine.equipment.forEach(function (m) {
+      var b = baseMap[m.id];
+      var tIdx = Object.prototype.hasOwnProperty.call(outMap, m.id) ? outMap[m.id] : -1;
+      if (!b) {
+        if (tIdx < 0) {
+          out.equipment.push(syncClone(m));
+          outMap[m.id] = out.equipment.length - 1;
+        } else {
+          out.equipment[tIdx] = syncClone(m);
+        }
+        return;
+      }
+      if (tIdx < 0) {
+        if (syncVal(m) !== syncVal(b)) {
+          out.equipment.push(syncClone(m));
+          outMap[m.id] = out.equipment.length - 1;
+        }
+        return;
+      }
+      var merged = out.equipment[tIdx];
+      var keys = {};
+      Object.keys(b).forEach(function (k) { keys[k] = true; });
+      Object.keys(m).forEach(function (k) { keys[k] = true; });
+      Object.keys(keys).forEach(function (k) {
+        if (syncVal(m[k]) === syncVal(b[k])) return;
+        if (m[k] === undefined) delete merged[k];
+        else merged[k] = m[k];
+      });
+    });
+
+    if (syncVal(mine.rigs) !== syncVal(base.rigs)) out.rigs = syncClone(mine.rigs);
+    if (syncVal(mine.jobs) !== syncVal(base.jobs)) out.jobs = syncClone(mine.jobs);
+    out.movements = syncUnionMoves(mine.movements, out.movements);
+    return normalizeState(out);
+  }
+
+  function syncComputePending(cur, remote) {
+    var base = syncBaseState() || { equipment: [], rigs: [], jobs: [], movements: [] };
+    var baseMap = {};
+    base.equipment.forEach(function (e) { baseMap[e.id] = e; });
+    var curMap = {};
+    cur.equipment.forEach(function (e) { curMap[e.id] = e; });
+    var remoteMap = {};
+    remote.equipment.forEach(function (e) { remoteMap[e.id] = e; });
+
+    var ids = {};
+    Object.keys(curMap).forEach(function (id) { ids[id] = true; });
+    Object.keys(remoteMap).forEach(function (id) { ids[id] = true; });
+
+    var changes = {};
+    Object.keys(ids).forEach(function (id) {
+      var c = curMap[id];
+      var r = remoteMap[id];
+      var b = baseMap[id];
+      if (syncVal(c) === syncVal(r)) return;
+
+      if (!c) {
+        changes[id] = (b || r) ? { del: true } : { remove: true };
+        return;
+      }
+      if (b && syncVal(c) === syncVal(b)) {
+        changes[id] = { remove: true };
+        return;
+      }
+      var f = {};
+      if (b) {
+        var keys = {};
+        Object.keys(b).forEach(function (k) { keys[k] = true; });
+        Object.keys(c).forEach(function (k) { keys[k] = true; });
+        Object.keys(keys).forEach(function (k) {
+          if (k === 'id') return;
+          if (syncVal(c[k]) !== syncVal(b[k])) f[k] = (c[k] === undefined ? null : c[k]);
+        });
+        if (!Object.keys(f).length) {
+          changes[id] = { remove: true };
+          return;
+        }
+      } else {
+        Object.keys(c).forEach(function (k) { f[k] = c[k]; });
+      }
+      changes[id] = { f: f };
+    });
+
+    var rigsChanged = syncVal(cur.rigs) !== syncVal(remote.rigs);
+    var jobsChanged = syncVal(cur.jobs) !== syncVal(remote.jobs);
+    var remoteMoveIds = {};
+    (remote.movements || []).forEach(function (m) { if (m && m.id) remoteMoveIds[m.id] = true; });
+    var newMoves = (cur.movements || []).filter(function (m) {
+      return m && m.id && !remoteMoveIds[m.id];
+    });
+
+    return {
+      any: Object.keys(changes).length > 0 || rigsChanged || jobsChanged || newMoves.length > 0,
+      changes: changes,
+      rigsChanged: rigsChanged,
+      rigs: syncClone(cur.rigs),
+      jobsChanged: jobsChanged,
+      jobs: syncClone(cur.jobs),
+      newMoves: newMoves
+    };
+  }
+
+  function syncPersistCache() {
+    try {
+      localStorage.setItem(SYNC_CACHE_KEY, JSON.stringify({ entries: SYNC.entries, meta: SYNC.meta, seq: SYNC.seq }));
+      if (SYNC.remoteState) localStorage.setItem(SYNC_BASE_KEY, JSON.stringify(SYNC.remoteState));
+    } catch (e) { /* ignore quota errors */ }
+  }
+
+  function syncPersist() {
+    try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) { /* ignore */ }
+    syncPersistCache();
+  }
+
+  function syncLoadCache() {
+    try {
+      var c = JSON.parse(localStorage.getItem(SYNC_CACHE_KEY) || 'null');
+      if (c && c.entries && typeof c.entries === 'object') {
+        SYNC.entries = c.entries;
+        SYNC.meta = c.meta || {};
+        SYNC.seq = (typeof c.seq === 'number') ? c.seq : 0;
+      }
+    } catch (e) { /* ignore */ }
+    try {
+      var b = JSON.parse(localStorage.getItem(SYNC_BASE_KEY) || 'null');
+      if (b && Array.isArray(b.equipment)) SYNC.remoteState = normalizeState(b);
+    } catch (e) { /* ignore */ }
+  }
+
+  function syncInit() {
+    try { SYNC.client = localStorage.getItem(SYNC_CLIENT_KEY) || ''; } catch (e) { SYNC.client = ''; }
+    if (!SYNC.client) {
+      SYNC.client = 'd' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+      try { localStorage.setItem(SYNC_CLIENT_KEY, SYNC.client); } catch (e) { /* ignore */ }
+    }
+    SYNC.ownPath = SYNC_ENTRY_PREFIX + SYNC.client;
+    syncLoadCache();
+    SYNC.ready = true;
+  }
+
+  function syncSchedulePush() {
+    SYNC.dirty = true;
+    if (!SYNC.ready) return;
+    syncSetStatus('busy', '💾 جاري الحفظ للفريق', 'التعديلات بتتحفظ على السحابة المشتركة...');
+    if (SYNC.pushTimer) clearTimeout(SYNC.pushTimer);
+    SYNC.pushTimer = setTimeout(function () {
+      SYNC.pushTimer = null;
+      syncPush();
+    }, 900);
+  }
+
+  function syncRefreshRun(forceAll) {
+    if (!SYNC.enabled) return Promise.resolve(false);
+    return syncReq('/v2/list/' + SYNC.ns, {}).then(function (list) {
+      if (!list || !Array.isArray(list.entries)) throw new Error('sync list failed');
+      var paths = list.entries.filter(function (e) { return e && String(e.path).indexOf(SYNC_ENTRY_PREFIX) === 0; });
+      var present = {};
+      paths.forEach(function (e) { present[e.path] = true; });
+
+      Object.keys(SYNC.entries).forEach(function (p) {
+        if (!present[p]) { delete SYNC.entries[p]; delete SYNC.meta[p]; }
+      });
+
+      var toFetch = [];
+      paths.forEach(function (e) {
+        if (e.path === SYNC.ownPath && SYNC.entries[SYNC.ownPath]) return;
+        var old = SYNC.meta[e.path];
+        if (forceAll || !SYNC.entries[e.path] || old === undefined || e.updated_at > old) toFetch.push(e);
+      });
+
+      var fetched = 0;
+      var jobs = toFetch.map(function (e) {
+        return syncReq('/' + e.path, {}).then(function (entry) {
+          if (entry && entry.changes) {
+            SYNC.entries[e.path] = entry;
+            SYNC.meta[e.path] = e.updated_at;
+            if (typeof entry.seq === 'number') SYNC.seq = Math.max(SYNC.seq, entry.seq);
+            fetched++;
+          }
+        }).catch(function (err) {
+          console.warn('sync entry fetch', e.path, err);
+        });
+      });
+
+      return Promise.all(jobs).then(function () {
+        var stateBefore = syncVal(state);
+        var baseline = SYNC.remoteState || syncBaseState();
+        var remote = syncApplyEntries(syncEntriesArray());
+        if (!remote) throw new Error('sync base missing');
+        var merged = syncMergePending(baseline, state, remote);
+        var remoteChanged = syncVal(baseline) !== syncVal(remote);
+        state = normalizeState(merged);
+        SYNC.remoteState = remote;
+        SYNC.dirty = syncVal(state) !== syncVal(remote);
+        syncPersistCache();
+        if (syncVal(state) !== stateBefore) renderAll();
+        if (SYNC.dirty && !SYNC.pushing) syncSchedulePush();
+        return fetched > 0 || remoteChanged;
+      });
+    });
+  }
+
+  function syncRefresh(forceAll) {
+    if (SYNC.refreshing) return SYNC.refreshing;
+    SYNC.refreshing = syncRefreshRun(!!forceAll).then(function (r) {
+      SYNC.refreshing = null;
+      return r;
+    }, function (e) {
+      SYNC.refreshing = null;
+      throw e;
+    });
+    return SYNC.refreshing;
+  }
+
+  function syncPull(force) {
+    if (!SYNC.enabled) return Promise.resolve(false);
+    if (force || SYNC.dirty) syncSetStatus('busy', '🔄 جاري التحديث', 'بنقرأ آخر تعديلات الفريق...');
+    return syncRefresh(!!force).then(function (changed) {
+      SYNC.lastPullAt = new Date();
+      if (SYNC.dirty) syncSetStatus('busy', '💾 جاري الحفظ للفريق', 'في تعديلات لسه بتتحفظ...');
+      else syncSetStatus('ok', '🟢 متزامن', 'آخر تحديث: ' + syncTimeStr());
+      return changed;
+    }).catch(function (e) {
+      console.warn('sync pull', e);
+      syncSetStatus('err', '⚠ غير متزامن', 'تعذر الاتصال بالسحابة المشتركة. التعديلات محفوظة على الجهاز وهتتحاول تلقائيًا.');
+      return false;
+    });
+  }
+
+  function syncNextSeq() {
+    var url = '/v2/increment/' + SYNC.ns + '/seq';
+    function inc() {
+      return syncReq(url, { method: 'POST', body: JSON.stringify({ key: 'n', by: 1 }) });
+    }
+    return inc().then(function (r) {
+      if (r && typeof r.n === 'number') return r.n;
+      return syncReq('/seq', { method: 'POST', body: JSON.stringify({ n: 0 }) }).then(inc).then(function (r2) {
+        if (r2 && typeof r2.n === 'number') return r2.n;
+        throw new Error('sync seq failed');
+      });
+    });
+  }
+
+  function syncPush() {
+    if (!SYNC.enabled) return Promise.resolve(false);
+    if (SYNC.pushing) { SYNC.pushAgain = true; return Promise.resolve(false); }
+    if (SYNC.pushTimer) { clearTimeout(SYNC.pushTimer); SYNC.pushTimer = null; }
+    SYNC.pushing = true;
+    syncSetStatus('busy', '💾 جاري الحفظ للفريق', 'بنحفظ تعديلاتك للفريق...');
+
+    return syncRefresh(false).then(function () {
+      var pending = syncComputePending(state, SYNC.remoteState);
+      if (!pending.any) {
+        SYNC.dirty = false;
+        syncPersistCache();
+        syncSetStatus('ok', '🟢 متزامن', 'آخر تحديث: ' + syncTimeStr());
+        return false;
+      }
+
+      var own = SYNC.entries[SYNC.ownPath] ? syncClone(SYNC.entries[SYNC.ownPath]) : null;
+      own = own || { v: 2, id: SYNC.client, changes: {}, mv: [] };
+      own.v = 2;
+      own.id = SYNC.client;
+      own.at = new Date().toISOString();
+      own.changes = own.changes || {};
+      own.mv = Array.isArray(own.mv) ? own.mv : [];
+
+      return syncNextSeq().then(function (seq) {
+        own.seq = seq;
+        SYNC.seq = Math.max(SYNC.seq, seq);
+        Object.keys(pending.changes).forEach(function (id) {
+          var ch = pending.changes[id];
+          if (ch.remove) { delete own.changes[id]; return; }
+          var out = { seq: seq };
+          if (ch.del) out.del = true;
+          else out.f = ch.f;
+          own.changes[id] = out;
+        });
+        if (pending.rigsChanged) { own.rigs = pending.rigs; own.rigsSeq = seq; }
+        if (pending.jobsChanged) { own.jobs = pending.jobs; own.jobsSeq = seq; }
+        if (pending.newMoves.length) {
+          own.mv = syncUnionMoves(own.mv, pending.newMoves);
+          own.mvAt = own.at;
+        }
+
+        var body = JSON.stringify(own);
+        while (body.length > SYNC_MAX_CHARS && own.mv.length > 1) {
+          own.mv.pop();
+          body = JSON.stringify(own);
+        }
+        if (body.length > SYNC_MAX_CHARS) {
+          throw new Error('sync entry too large (' + body.length + ' chars)');
+        }
+
+        return syncReq('/' + SYNC.ownPath, { method: 'POST', body: body }).then(function () {
+          SYNC.entries[SYNC.ownPath] = own;
+          SYNC.meta[SYNC.ownPath] = Date.now();
+          var remote = syncApplyEntries(syncEntriesArray());
+          SYNC.remoteState = remote;
+          SYNC.dirty = syncVal(state) !== syncVal(remote);
+          syncPersistCache();
+          if (SYNC.dirty) syncSchedulePush();
+          SYNC.lastPushAt = new Date();
+          syncSetStatus('ok', '🟢 متزامن', 'آخر حفظ للفريق: ' + syncTimeStr());
+          return true;
+        });
+      });
+    }).then(function (ok) {
+      SYNC.pushing = false;
+      if (SYNC.pushAgain) { SYNC.pushAgain = false; setTimeout(syncPush, 250); }
+      return ok;
+    }).catch(function (e) {
+      SYNC.pushing = false;
+      console.warn('sync push', e);
+      syncSetStatus('err', '⚠ غير متزامن', 'تعذر حفظ التعديل للفريق. محفوظ على الجهاز وهيتعاد تلقائيًا.');
+      setTimeout(function () {
+        if (!SYNC.pushing && !document.hidden) syncPush();
+      }, 10000);
+      return false;
+    });
+  }
+
+  function syncNow() {
+    if (!SYNC.enabled) { toast('المزامنة غير مفعّلة', 'error'); return; }
+    syncSetStatus('busy', '🔄 جاري المزامنة', 'بنزامن بيانات الفريق...');
+    syncPull(true).then(function () {
+      if (SYNC.dirty) return syncPush();
+      return null;
+    }).then(function () {
+      if (!SYNC.dirty) {
+        syncSetStatus('ok', '🟢 متزامن', 'آخر تحديث: ' + syncTimeStr());
+        toast('تمت المزامنة مع الفريق', 'success');
+      }
+    }).catch(function (e) {
+      console.warn('sync now', e);
+      toast('تعذرت المزامنة. جرّب تاني بعد شوية.', 'error');
+    });
+  }
+
+  function syncStart() {
+    if (!SYNC.enabled) {
+      syncSetStatus('err', '⚠ بدون مزامنة', 'بيانات المشروع غير متاحة للمزامنة');
+      return;
+    }
+    syncInit();
+    syncSetStatus('busy', '🔄 جاري الاتصال', 'بنوصّل بالسحابة المشتركة...');
+    syncPull(false).then(function () {
+      if (SYNC.dirty && !SYNC.pushing) syncPush();
+    });
+    SYNC.timer = setInterval(function () {
+      if (!document.hidden) syncPull(false);
+    }, SYNC.interval);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) syncPull(false);
+    });
+    window.addEventListener('online', function () { syncPull(false); });
+    window.addEventListener('storage', function (e) {
+      if (e.key !== LS_KEY || !e.newValue) return;
+      try {
+        var s = JSON.parse(e.newValue);
+        if (s && Array.isArray(s.equipment)) {
+          state = normalizeState(s);
+          renderAll();
+        }
+      } catch (err) { /* ignore */ }
+    });
   }
 
   function pushMovement(eq, before) {
@@ -9053,7 +9627,7 @@ window.PROJECT_DATA = {
       return;
     }
     if (state.meta && state.meta.project) {
-      el.innerHTML = '<div class="banner"><span>📋</span><div>البيانات الحالية محمّلة من <b>قائمة معدات المشروع</b> (' + state.equipment.length + ' معدة · ' + state.rigs.length + ' بريمة). أي تعديل بتعمله بيتحفظ على الجهاز ده.</div><button class="btn sm ghost" onclick="App.loadProject()">إعادة تحميل بيانات المشروع</button></div>';
+      el.innerHTML = '<div class="banner"><span>📋</span><div>البيانات الحالية محمّلة من <b>قائمة معدات المشروع</b> (' + state.equipment.length + ' معدة · ' + state.rigs.length + ' بريمة). أي تعديل بتعمله بيتحفظ على الجهاز <b>وبيتزامن مع كل الأجهزة</b> تلقائيًا.</div><button class="btn sm ghost" onclick="App.loadProject()">إعادة تحميل بيانات المشروع</button></div>';
       return;
     }
     el.innerHTML = '';
@@ -10144,7 +10718,7 @@ window.PROJECT_DATA = {
       try {
         var data = JSON.parse(reader.result);
         if (!data || !Array.isArray(data.equipment)) throw new Error('bad');
-        if (!confirm('استعادة النسخة الاحتياطية هتستبدل البيانات الحالية كلها. متأكد؟')) return;
+        if (!confirm('استعادة النسخة الاحتياطية هتستبدل بيانات الفريق كلها على كل الأجهزة. متأكد؟')) return;
         state = normalizeState(data);
         state.meta.demo = false;
         saveState();
@@ -10216,7 +10790,7 @@ window.PROJECT_DATA = {
   }
 
   function clearData(skipConfirm) {
-    if (!skipConfirm && !confirm('هيتم مسح كل المعدات والبريمات والجوبات والسجل من هذا الجهاز. متأكد؟')) return;
+    if (!skipConfirm && !confirm('هيتم مسح كل المعدات والبريمات والجوبات والسجل من كل الأجهزة المشتركة، مش من الجهاز ده بس. متأكد؟')) return;
     state = { meta: { demo: false }, rigs: [], jobs: [], equipment: [], movements: [] };
     saveState();
     renderAll();
@@ -10227,7 +10801,7 @@ window.PROJECT_DATA = {
     var p = projectState();
     if (!p) { toast('ملف بيانات المشروع (project-data.js) غير موجود', 'error'); return; }
     var hasData = state.equipment.length > 0 && !(state.meta && state.meta.demo);
-    if (hasData && !confirm('هيتم استبدال البيانات الحالية ببيانات المشروع الأساسية. متأكد؟')) return;
+    if (hasData && !confirm('هيتم استبدال بيانات الفريق كلها ببيانات المشروع الأساسية، وده هيمسح كل التعديلات المشتركة. متأكد؟')) return;
     state = p;
     saveState();
     renderAll();
@@ -10235,7 +10809,7 @@ window.PROJECT_DATA = {
   }
 
   function loadDemo() {
-    if (!confirm('تحميل البيانات التجريبية هيستبدل البيانات الحالية. متأكد؟')) return;
+    if (!confirm('تحميل البيانات التجريبية هيستبدل بيانات الفريق كلها على كل الأجهزة. متأكد؟')) return;
     var s = demoState();
     s.meta.demoChosen = true;
     state = s;
@@ -10300,6 +10874,8 @@ window.PROJECT_DATA = {
     if (projectBtn) projectBtn.addEventListener('click', loadProject);
     var clearBtn = $('#clearBtn');
     if (clearBtn) clearBtn.addEventListener('click', function () { clearData(false); });
+    var syncBtn = $('#syncNowBtn');
+    if (syncBtn) syncBtn.addEventListener('click', syncNow);
 
     document.addEventListener('keydown', function (e) {
       if (e.key === 'Escape') closeModal();
@@ -10310,6 +10886,7 @@ window.PROJECT_DATA = {
     renderAll();
     route();
     saveState();
+    syncStart();
   }
 
   window.App = {
@@ -10327,7 +10904,11 @@ window.PROJECT_DATA = {
     setMapFilter: setMapFilter,
     locateEquipment: locateEquipment,
     loadProject: loadProject,
-    clearData: clearData
+    clearData: clearData,
+    syncNow: syncNow,
+    syncPush: syncPush,
+    syncPull: syncPull,
+    _sync: SYNC
   };
 
   init();
